@@ -1,0 +1,100 @@
+# SDD SPEC — SHOP NGUYỄN TIẾN (SSR + THIN CLIENT + CDN)
+> File đặc tả chuẩn cho AI code. Cấm placeholder ('// TODO', '...'), cấm đổi tên route, tham số hoặc field JSON đã khóa.
+
+## 1. Kiến trúc, SSR & CDN
+- Backend: Node.js v20+, Express, JWT trong 'HttpOnly' cookie (hỗ trợ cả 'Authorization: Bearer'), 'bcrypt' (cost 12), 'dotenv'.
+- SSR + Thin Client: Server render HTML trực tiếp từ PostgreSQL (kèm escape HTML chống XSS), truyền sẵn dữ liệu ban đầu, trạng thái đăng nhập và theme. Phía trình duyệt chỉ giữ vai trò Thin Client: gửi request, hiển thị kết quả, nút copy, chuyển tab '#bank' / '#thecao' và đổi theme — không dồn logic giá tiền, tồn kho hay phân quyền lên client.
+- CDN: Dùng CDN cho TailwindCSS, Google Fonts ('Space Grotesk' + 'JetBrains Mono'), Bootstrap Icons, Font Awesome, Chart.js (trang '/admin'), 'ui-avatars.com' và 'img.vietqr.io'. Cấu hình 'helmet' CSP tương thích các CDN này; nếu CDN lỗi/chậm thì giao diện vẫn đọc được và form vẫn hoạt động.
+- Giao diện: Nền tối '#060714' kết hợp lưới tọa độ mờ, ánh tím '#7c3aed', neon cyan '#00f0ff', điểm nhấn đỏ '#ff2a5f', thẻ kính mờ ('glassmorphism'). Hỗ trợ chuyển Dark / Light mode lưu 'localStorage' và đồng bộ ngay lúc SSR để không nháy giao diện.
+- Database & Cache: PostgreSQL ('pg' pool) dùng transaction ('BEGIN ... COMMIT / ROLLBACK') và khóa hàng ('FOR UPDATE', 'FOR UPDATE SKIP LOCKED') để không bán trùng acc lúc flash sale. Cache danh sách/chi tiết sản phẩm TTL 30s (xóa cache khi admin sửa/nhập kho) bằng in-memory LRU/Map hoặc Redis ('REDIS_URL').
+- Deploy Render: Chạy theo 'process.env.PORT', bật 'trust proxy', có 'GET /health'.
+
+## 2. Schema PostgreSQL
+- 'users': 'id' ('SERIAL PK'), 'username' ('VARCHAR(64) UNIQUE NOT NULL'), 'email' ('VARCHAR(160) UNIQUE NOT NULL'), 'phone' ('VARCHAR(20)'), 'password_hash' ('TEXT NOT NULL'), 'balance' ('BIGINT NOT NULL DEFAULT 0 CHECK (balance >= 0)'), 'membership' ('VARCHAR(32) NOT NULL DEFAULT 'Member''), 'role' ('VARCHAR(20) NOT NULL DEFAULT 'user''), 'created_at' ('TIMESTAMPTZ NOT NULL DEFAULT NOW()').
+- 'products': 'id' ('SERIAL PK'), 'title' ('VARCHAR(200) NOT NULL'), 'slug' ('VARCHAR(220) UNIQUE NOT NULL'), 'category' ('VARCHAR(32) NOT NULL CHECK (category IN ('tool', 'code', 'acc_random', 'acc_pre'))'), 'description' ('TEXT NOT NULL DEFAULT '''), 'price' ('BIGINT NOT NULL CHECK (price >= 0)'), 'thumbnail' ('TEXT NOT NULL DEFAULT '''), 'delivery_type' ('VARCHAR(32) NOT NULL CHECK (delivery_type IN ('link', 'stock', 'manual_email'))'), 'download_url' ('TEXT NULL'), 'is_active' ('BOOLEAN NOT NULL DEFAULT TRUE'), 'created_at' ('TIMESTAMPTZ NOT NULL DEFAULT NOW()').
+- 'product_stocks': 'id' ('SERIAL PK'), 'product_id' ('INT NOT NULL REFERENCES products(id) ON DELETE CASCADE'), 'credential' ('TEXT NOT NULL'), 'is_sold' ('BOOLEAN NOT NULL DEFAULT FALSE'), 'order_id' ('INT NULL'), 'created_at' ('TIMESTAMPTZ NOT NULL DEFAULT NOW()').
+- 'orders': 'id' ('SERIAL PRIMARY KEY'), 'order_code' ('VARCHAR(64) UNIQUE NOT NULL'), 'user_id' ('INT NOT NULL REFERENCES users(id)'), 'product_id' ('INT NOT NULL REFERENCES products(id)'), 'quantity' ('INT NOT NULL DEFAULT 1 CHECK (quantity > 0)'), 'total_price' ('BIGINT NOT NULL CHECK (total_price >= 0)'), 'delivered_data' ('TEXT NOT NULL'), 'customer_note' ('TEXT NULL' — lưu Gmail cho 'acc_pre'), 'status' ('VARCHAR(24) NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'processing', 'cancelled'))'), 'created_at' ('TIMESTAMPTZ NOT NULL DEFAULT NOW()').
+- 'deposits_bank': 'id' ('SERIAL PRIMARY KEY'), 'user_id' ('INT NOT NULL REFERENCES users(id)'), 'trans_code' ('VARCHAR(64) UNIQUE NOT NULL'), 'amount' ('BIGINT NOT NULL CHECK (amount > 0)'), 'status' ('VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'success', 'cancelled'))'), 'created_at' ('TIMESTAMPTZ NOT NULL DEFAULT NOW()').
+- 'deposits_card': 'id' ('SERIAL PRIMARY KEY'), 'user_id' ('INT NOT NULL REFERENCES users(id)'), 'request_id' ('VARCHAR(64) UNIQUE NOT NULL'), 'telco' ('VARCHAR(24) NOT NULL'), 'code' ('VARCHAR(64) NOT NULL'), 'serial' ('VARCHAR(64) NOT NULL'), 'declared_value' ('BIGINT NOT NULL CHECK (declared_value > 0)'), 'actual_received' ('BIGINT NOT NULL DEFAULT 0 CHECK (actual_received >= 0)'), 'status' ('INT NOT NULL DEFAULT 99'), 'message' ('TEXT NOT NULL DEFAULT 'PENDING''), 'created_at' ('TIMESTAMPTZ NOT NULL DEFAULT NOW()').
+- Index: 'users(username)', 'users(email)', 'product_stocks(product_id, is_sold)', 'orders(user_id, created_at DESC)', 'deposits_card(request_id)', kèm chặn trùng '(code, serial)' khi đang chờ hoặc đã thành công.
+
+## 3. Luồng nghiệp vụ chính
+- Mua hàng ('POST /api/v3/buy'):
+  - Đọc 'id' sản phẩm từ query '?id=...' (có thể fallback 'req.body.id'). Mở transaction ('BEGIN'), khóa hàng user bằng 'SELECT id, balance FROM users WHERE id = $1 FOR UPDATE'.
+  - Lấy sản phẩm 'is_active = TRUE', tính 'total_price = price * quantity' ('quantity >= 1', mặc định '1'), kiểm tra đủ số dư.
+  - Theo 'delivery_type':
+    - 'stock' ('acc_random'): 'SELECT id, credential FROM product_stocks WHERE product_id = $1 AND is_sold = FALSE ORDER BY id ASC LIMIT $2 FOR UPDATE SKIP LOCKED'. Không đủ hàng thì 'ROLLBACK'. Đánh dấu 'is_sold = TRUE, order_id = <order.id>', gộp 'delivered_data', đặt 'status = 'completed''.
+    - 'link' ('tool', 'code'): Trả 'download_url' làm 'delivered_data', đặt 'status = 'completed''.
+    - 'manual_email' ('acc_pre'): Yêu cầu 'customer_email' hợp lệ, lưu vào 'customer_note', đặt 'status = 'processing'' chờ Admin cấp.
+  - Trừ tiền user, tạo đơn trong 'orders', 'COMMIT', xóa cache sản phẩm.
+- Nạp VietQR:
+  - Tạo mã 'NT<userId>_<random>', lưu 'deposits_bank' ('pending').
+  - Link QR: 'https://img.vietqr.io/image/ZaloPay-0818709994-compact.svg?amount=${amount}&addInfo=${encodeURIComponent(transCode)}&accountName=${encodeURIComponent('Nguyễn Tiến')}'.
+  - Cộng tiền qua 'POST /api/v2/webhook/bank' (kiểm tra 'WEBHOOK_SECRET', khớp 'trans_code' & tiền, idempotent) hoặc Admin duyệt tay ('GET|POST /api/admin/deposits/approve').
+- Nạp thẻ cào ('/chargingws/v2'):
+  - Validate input, chống trùng '(code, serial)', tạo 'request_id', ký 'sign = md5(CARD_PARTNER_KEY + code + serial)'.
+  - Gửi tới '${CARD_API_URL}/chargingws/v2' với 'telco', 'code', 'serial', 'amount', 'request_id', 'partner_id: CARD_PARTNER_ID', 'sign', 'command: 'charging''.
+  - Lưu 'deposits_card'. Callback 'GET|POST /api/v2/callback/thecao' kiểm tra 'sign', chỉ cộng 'actual_received' trong transaction khi record đang ở trạng thái '99' và callback báo 'status' là '1' hoặc '2' (idempotent).
+
+## 4. Routes & API Contract
+
+### SSR Pages
+1. 'GET /' & 'GET /home' — Trang chủ (danh mục 'tool', 'code', 'acc_random', 'acc_pre', sản phẩm, số dư nếu đã đăng nhập, Dark/Light toggle).
+2. 'GET /login' — Đăng nhập.
+3. 'GET /register' — Đăng ký.
+4. 'GET /product' ('?id=...') — Chi tiết sản phẩm, chọn số lượng hoặc nhập Gmail ('acc_pre'), nút mua.
+5. 'GET /nap-tien' ('#bank', '#thecao') — Nạp VietQR & thẻ cào + lịch sử nạp.
+6. 'GET /history/buy' — Lịch sử đơn hàng đã mua, copy nhanh link/tài khoản/Gmail.
+7. 'GET /account' — Thông tin tài khoản & đổi mật khẩu.
+8. 'GET /dieu-khoan' — Điều khoản & chính sách bảo hành.
+9. 'GET /admin' — Trang quản trị (xác thực 'ADMIN_KEY', mặc định 'NMT-SHOP-VIP-PRO-1311' qua env; biểu đồ doanh thu Chart.js CDN, CRUD sản phẩm, nhập kho bulk 'tk|mk', duyệt nạp & xử lý đơn 'acc_pre').
+
+### Client APIs
+10. 'POST /api/v1/login' — Giới hạn 5 req / 3 phút / IP, vi phạm chặn 30 phút. Trả về '{"success":true,"login":true}' + set HttpOnly cookie.
+11. 'POST /api/v1/register' — Giới hạn 5 req / 3 phút / IP, vi phạm chặn 30 phút. Trả về '{"success":true,"register":true}'.
+12. 'POST /api/v1/account' — Trả về:
+    '''json
+    {
+      "success": true,
+      "user": {
+        "avatar": "[https://ui-avatars.com/api/?name=](https://ui-avatars.com/api/?name=)<username>&background=7c3aed&color=fff&size=40",
+        "balance": 0,
+        "created_at": "2026-08-29T06:33:41.53726+00:00",
+        "email": "user@gmail.com",
+        "id": "1",
+        "membership": "Member",
+        "orders_count": 1,
+        "phone": "0...",
+        "username": "..."
+      }
+    }
+    '''
+13. 'POST /api/v1/password' — Kiểm tra mật khẩu cũ ('bcrypt.compare'), cập nhật mật khẩu mới ('bcrypt.hash' cost 12).
+14. 'POST /api/v2/nap/bank' — Body '{ amount }' -> Tạo 'NT<userId>_<random>', lưu 'deposits_bank', trả '{ "success": true, "qr_url": "...", "trans_code": "...", "amount": ..., "bank_info": { ... } }'.
+15. 'POST /api/v2/nap/thecao' — Body '{ telco, code, serial, amount }' -> Chống trùng 'code+serial', gọi '/chargingws/v2', lưu 'deposits_card'.
+16. 'GET|POST /api/v2/callback/thecao' — Callback thẻ cào idempotent.
+17. 'POST /api/v2/webhook/bank' — Webhook nạp bank tự động ('WEBHOOK_SECRET'), idempotent.
+18. 'POST /api/v3/history/buy' — Trả về:
+    '''json
+    {
+      "success": true,
+      "id": "1",
+      "username": "...",
+      "oder": []
+    }
+    '''
+19. 'POST /api/v3/buy' ('?id=...', body '{ quantity?, customer_email? }') — Mua hàng atomic, trừ tiền, trả kết quả đơn hàng.
+
+### Admin APIs (Header: 'x-admin-key' hoặc session admin)
+20. 'GET /api/admin/stats' — Doanh thu theo ngày/tháng, tổng đơn, tổng số dư khách, tồn kho từng sản phẩm.
+21. 'GET|POST|PUT|DELETE /api/admin/products' — CRUD sản phẩm, sửa giá, danh mục & 'download_url'.
+22. 'POST /api/admin/stocks/bulk' — Nhập kho bulk dạng text ('tk|mk' mỗi dòng), bỏ dòng trống và trùng lặp.
+23. 'GET|POST /api/admin/deposits/approve' — Xem & duyệt nạp bank thủ công hoặc hoàn tất đơn 'acc_pre'.
+
+## 5. Bảo mật, hiệu năng & cách xuất code
+- SQL dùng tham số '$1..$n' 100%, escape dữ liệu SSR chống XSS, bật 'helmet' (CSP cho CDN), 'cors', giới hạn body '100kb', rate limit global '120 req/phút/IP' kết hợp strict limit '5 req/3 phút/IP' (chặn '30 phút') cho login/register.
+- Mục tiêu phản hồi API nhanh ('< 100ms' khi DB & mạng ổn định), khóa transaction chuẩn tránh race condition.
+- Khi làm code, chia 3 đợt và tự phản biện v2 sau mỗi đợt:
+  - Đợt 1: 'package.json', '.env.example', 'src/db/schema.sql', 'src/db/pool.js', 'src/middlewares/*', 'src/views/layout.js', 'src/server.js'.
+  - Đợt 2: 'src/services/card.service.js', 'src/services/shop.service.js', 'src/routes/pages.routes.js', 'src/routes/auth.routes.js', 'src/routes/deposit.routes.js', 'src/routes/shop.routes.js', 'src/routes/admin.routes.js'.
+  - Đợt 3: 'public/assets/js/thin-client.js', 'public/assets/css/galaxy.css', 'tests/api.test.js'.
