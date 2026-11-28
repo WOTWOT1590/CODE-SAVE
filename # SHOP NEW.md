@@ -1,10 +1,9 @@
 ### KIẾN TRÚC TỔNG THỂ ###
 Backend Runtime & Framework: Node.js 20+ + Express kết hợp Server-Side Rendering (SSR) để trả HTML đã có dữ liệu ngay từ server, đi cùng Thin Client (HTML/JS mỏng chỉ lo tương tác UI, gọi API, copy nhanh, chuyển tab/theme) và ưu tiên nạp tài nguyên giao diện qua CDN.
-Giao diện cho tất cả: HTML/CSS/JS thuần kết hợp TailwindCSS
 Môi trường triển khai: Render Web Service, kết nối PostgreSQL và cache/rate-limit phù hợp.
 Phong cách: Cyberpunk + Galaxy Vũ Trụ sang trọng, lưới tọa độ mờ,thẻ kính mờ (glassmorphism),Dark / Light Mode: Nút chuyển chế độ sáng/tối đồng bộ từ lúc SSR render (tránh nháy giao diện) và lưu lựa chọn (cache)
 Kiểu chữ: Space Grotesk
-CDN & Fallback: Nạp TailwindCSS, Google Fonts (Space Grotesk, JetBrains Mono), Bootstrap Icons, Font Awesome, Chart.js (cho trang quản trị), ui-avatars.com và img.vietqr.io qua CDN; cấu hình CSZ tương thích và giữ phương án dự phòng khi mạng chậm hoặc chặn CDN.
+CDN & Fallback: Nạp TailwindCSS, Google Fonts (Space Grotesk, JetBrains Mono), Bootstrap Icons, Font Awesome, Chart.js (cho trang quản trị), ui-avatars.com và img.vietqr.io qua CDN; cấu hình CSP tương thích và giữ phương án dự phòng khi mạng chậm hoặc chặn CDN.
 # Sản Phẩm #
 Tool (link)
 Code (link)
